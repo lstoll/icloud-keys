@@ -2,7 +2,8 @@
 # Snapshots (prereleases) of both tools on default-branch pushes;
 # full releases on <tool>-v* tags (age-plugin-icloud-v1.2.3,
 # icloud-ssh-agent-v1.2.3). A tag builds only its own tool. (v0.1.0 predates
-# this and is a plain v* tag.)
+# this and is a plain v* tag.) Either push the tag, or publish a release for a
+# new tag in the GitHub UI; the build then attaches the zip to that release.
 #
 # Repo Actions secrets: DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD,
 # ASC_API_KEY_P8. Same-repo PRs from the owner can sign (artifact only).
@@ -103,13 +104,19 @@ jobs:
           PRERELEASE: ${{ steps.version.outputs.prerelease }}
           TOOL: ${{ matrix.tool }}
         run: |
-          if [ "$PRERELEASE" = true ]; then
-            gh release create "$TAG" "dist/${TOOL}-${VERSION}-darwin.zip" \
+          zip="dist/${TOOL}-${VERSION}-darwin.zip"
+          # A release published from the GitHub UI creates the tag, so the
+          # release already exists: attach the zip and keep its title and notes.
+          # This also makes re-running a failed job safe.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" --clobber
+          elif [ "$PRERELEASE" = true ]; then
+            gh release create "$TAG" "$zip" \
               --title "snapshot ${TOOL} ${VERSION}" \
               --prerelease \
               --latest=false
           else
-            gh release create "$TAG" "dist/${TOOL}-${VERSION}-darwin.zip" \
+            gh release create "$TAG" "$zip" \
               --title "$TAG" \
               --generate-notes \
               --latest
