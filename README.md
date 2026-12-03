@@ -137,4 +137,4 @@ Changing a policy or exporting a key requires approval. Use a new filename for t
 
 Run `TOOL=age-plugin-icloud ./scripts/sign.sh` or `TOOL=icloud-ssh-agent ./scripts/sign.sh` to build an app with your Apple Development signing identity. Building `icloud-ssh-agent` needs Xcode or its command line tools, because it uses cgo for the unified log. You'll need a provisioning profile for the matching bundle ID (`li.lds.age-plugin-icloud` or `li.lds.icloud-ssh-agent`).
 
-With Developer ID and notarization credentials configured, run `./scripts/dist.sh` with the same `TOOL` to sign, notarize, and zip the app. The release workflow builds each tool from its own version tags.
+With Developer ID and notarization credentials configured, run `./scripts/dist.sh` with the same `TOOL` to sign, notarize, and zip the app. The release workflow builds each tool from its own version tags. To release, push a tag such as `age-plugin-icloud-v1.2.3`, or publish a release with that new tag in the GitHub UI. Either way, the workflow attaches the signed zip and updates the Homebrew cask.
