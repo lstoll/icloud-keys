@@ -3,7 +3,7 @@ module lds.li/icloud-keys
 go 1.27.4
 
 require (
-	filippo.io/age v1.3.2
+	filippo.io/age v1.4.0
 	github.com/ebitengine/purego v0.11.3
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
