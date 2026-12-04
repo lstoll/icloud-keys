@@ -35,6 +35,8 @@ type attrs struct {
 	PublicKey string `json:"publicKey"` // authorized_keys format, no comment
 	Policy    string `json:"policy"`
 	Created   int64  `json:"created,omitempty"`
+	// Archived keys stay in the keychain but the agent ignores them.
+	Archived bool `json:"archived,omitempty"`
 }
 
 // Backend is the subset of kc.Store this package uses; tests substitute it.
@@ -176,6 +178,9 @@ func (s *Store) add(name string, priv any, policy sshagent.Policy) (sshagent.Key
 	}
 	for _, k := range existing {
 		if bytes.Equal(k.Public.Marshal(), signer.PublicKey().Marshal()) {
+			if k.Archived {
+				return sshagent.Key{}, fmt.Errorf("this key is already stored as %q (archived; unarchive it instead)", k.Name)
+			}
 			return sshagent.Key{}, fmt.Errorf("this key is already stored as %q", k.Name)
 		}
 	}
@@ -239,7 +244,7 @@ func parseItem(it kc.Item) (sshagent.Key, error) {
 	if err != nil {
 		return sshagent.Key{}, err
 	}
-	return sshagent.Key{Name: it.Name, Public: pub, Policy: pol}, nil
+	return sshagent.Key{Name: it.Name, Public: pub, Policy: pol, Archived: a.Archived}, nil
 }
 
 // Signer reads the secret. The agent calls it only after policy approval.
@@ -257,6 +262,37 @@ func (s *Store) SetPolicy(name string, policy sshagent.Policy) error {
 	if len(policy) == 0 {
 		return errors.New("empty policy")
 	}
+	return s.updateAttrs(name, fmt.Sprintf("change the policy of the “%s” SSH key to %s", name, policy), func(a *attrs) {
+		a.Policy = policy.String()
+	})
+}
+
+// Archive makes the agent ignore a key on every device, keeping it in the
+// keychain. It only takes access away, so it doesn't prompt. changed is false
+// if the key was already archived.
+func (s *Store) Archive(name string) (changed bool, err error) {
+	return s.setArchived(name, true, "")
+}
+
+// Unarchive puts an archived key back in use on every device after Touch ID.
+// changed is false, without a prompt, if the key wasn't archived.
+func (s *Store) Unarchive(name string) (changed bool, err error) {
+	return s.setArchived(name, false, fmt.Sprintf("unarchive the “%s” SSH key", name))
+}
+
+func (s *Store) setArchived(name string, archived bool, reason string) (bool, error) {
+	k, err := s.Key(name)
+	if err != nil {
+		return false, err
+	}
+	if k.Archived == archived {
+		return false, nil
+	}
+	return true, s.updateAttrs(name, reason, func(a *attrs) { a.Archived = archived })
+}
+
+// updateAttrs changes a key's attributes, after Touch ID if reason is set.
+func (s *Store) updateAttrs(name, reason string, change func(*attrs)) error {
 	it, err := s.b.Item(name)
 	if err != nil {
 		return err
@@ -265,10 +301,12 @@ func (s *Store) SetPolicy(name string, policy sshagent.Policy) error {
 	if err := json.Unmarshal(it.Attrs, &a); err != nil {
 		return fmt.Errorf("key %q attributes: %w", name, err)
 	}
-	if err := s.confirm(fmt.Sprintf("change the policy of the “%s” SSH key to %s", name, policy)); err != nil {
-		return err
+	if reason != "" {
+		if err := s.confirm(reason); err != nil {
+			return err
+		}
 	}
-	a.Policy = policy.String()
+	change(&a)
 	raw, err := json.Marshal(a)
 	if err != nil {
 		return err

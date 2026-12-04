@@ -27,6 +27,8 @@ Usage:
   icloud-ssh-agent public-key NAME
   icloud-ssh-agent set-policy NAME POLICY                 (asks for Touch ID)
   icloud-ssh-agent export NAME                            (asks for Touch ID)
+  icloud-ssh-agent archive NAME                           (agent ignores it)
+  icloud-ssh-agent unarchive NAME                         (asks for Touch ID)
   icloud-ssh-agent delete NAME
   icloud-ssh-agent install | uninstall | status
   icloud-ssh-agent reload                                 (restart if installed)
@@ -65,6 +67,10 @@ func main() {
 		err = cmdSetPolicy(args)
 	case "export":
 		err = cmdExport(args)
+	case "archive":
+		err = cmdArchive(args, true)
+	case "unarchive":
+		err = cmdArchive(args, false)
 	case "delete", "rm":
 		err = cmdDelete(args)
 	case "serve":
@@ -214,9 +220,13 @@ func cmdList(args []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tTYPE\tPOLICY\tFINGERPRINT")
+	fmt.Fprintln(w, "NAME\tTYPE\tSTATE\tPOLICY\tFINGERPRINT")
 	for _, k := range keys {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", k.Name, k.Public.Type(), k.Policy, ssh.FingerprintSHA256(k.Public))
+		state := "active"
+		if k.Archived {
+			state = "archived"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", k.Name, k.Public.Type(), state, k.Policy, ssh.FingerprintSHA256(k.Public))
 	}
 	return w.Flush()
 }
@@ -255,6 +265,33 @@ func cmdSetPolicy(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "%s: policy %s\n", pos[0], policy)
+	return nil
+}
+
+func cmdArchive(args []string, archive bool) error {
+	verb := map[bool]string{true: "archive", false: "unarchive"}[archive]
+	pos, err := parse(flag.NewFlagSet(verb, flag.ContinueOnError), args, 1)
+	if err != nil {
+		return err
+	}
+	s, err := sshstore.Open()
+	if err != nil {
+		return err
+	}
+	var changed bool
+	if archive {
+		changed, err = s.Archive(pos[0])
+	} else {
+		changed, err = s.Unarchive(pos[0])
+	}
+	if err != nil {
+		return err
+	}
+	if !changed {
+		fmt.Fprintf(os.Stderr, "%s is already %sd\n", pos[0], verb)
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "%sd %s on all devices\n", verb, pos[0])
 	return nil
 }
 

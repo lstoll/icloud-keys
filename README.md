@@ -131,6 +131,8 @@ icloud-ssh-agent set-policy work git=allow,ssh=prompt-5m
 
 You can pass `--policy` to `generate` or `import`. Generation creates a post-quantum `ssh-mldsa44-ed25519` key, which combines ML-DSA-44 with Ed25519 and stays secure as long as either half holds. Both the SSH client and the server must run OpenSSH 10.6 or later. The `ssh` that ships with macOS (OpenSSH 10.5) supports only an earlier draft, `ssh-mldsa44-ed25519@openssh.com`, so it can't use these keys; install a newer OpenSSH, for example with `brew install openssh`. For hosts that don't support it yet, pass `--type ecdsa-p384` for an `ecdsa-sha2-nistp384` key. Generation doesn't offer Ed25519 or other 256-bit curves on their own. Import accepts OpenSSH or PEM private keys (Ed25519, ECDSA, RSA, or `ssh-mldsa44-ed25519`), prompts if the key is encrypted, and leaves the source file in place. Use `-` as the filename to read from stdin.
 
+To retire a key without losing it, run `icloud-ssh-agent archive work`. The agent stops offering or signing with the key on every device, but it stays in iCloud Keychain, shows as `archived` in `list`, and can still be exported. `icloud-ssh-agent unarchive work` puts it back into use and requires approval.
+
 Changing a policy or exporting a key requires approval. Use a new filename for the export. `icloud-ssh-agent delete work` removes the key from iCloud Keychain and syncs that deletion to your other devices. `icloud-ssh-agent uninstall` removes the login item and leaves your keys in iCloud Keychain.
 
 ## Build from source

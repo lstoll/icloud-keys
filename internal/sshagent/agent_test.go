@@ -607,6 +607,28 @@ func TestDuplicateKeyDenied(t *testing.T) {
 	}
 }
 
+func TestArchivedKeyIgnored(t *testing.T) {
+	h := newHarness(t, Policy{PurposeGit: ActionAllow})
+	h.store.keys[0].Archived = true
+	c := h.client(t)
+	if keys, err := c.List(); err != nil || len(keys) != 0 {
+		t.Fatalf("List = %v, %v", keys, err)
+	}
+	if _, err := c.Sign(h.signer.PublicKey(), sshsigData("git")); err == nil {
+		t.Fatal("signed with an archived key")
+	}
+	if h.store.reads != 0 {
+		t.Fatal("read an archived key's secret")
+	}
+
+	// Archiving one of two names for the same key resolves the ambiguity.
+	h.store.keys = append(h.store.keys, Key{Name: "live", Public: h.signer.PublicKey(), Policy: Policy{PurposeGit: ActionAllow}})
+	h.store.signers["live"] = h.signer
+	if _, err := c.Sign(h.signer.PublicKey(), sshsigData("git")); err != nil {
+		t.Fatalf("sign with the unarchived name: %v", err)
+	}
+}
+
 // TestCompositeKey serves an ssh-mldsa44-ed25519 key through the agent
 // protocol: listing, userauth and SSHSIG signatures.
 func TestCompositeKey(t *testing.T) {
