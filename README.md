@@ -118,6 +118,8 @@ Each key has its own policy. By default, the agent allows signatures in the `git
 
 Use `allow` to sign immediately, `prompt` to ask each time, `prompt-5m` to reuse approval for the same key and purpose for five minutes, or `deny` to refuse. The agent also refuses unlisted purposes and requests it can't classify.
 
+To stop the prompts for a while, run `icloud-ssh-agent unlock work --for 30m`. The default is 10 minutes and the maximum is 8 hours. After one approval, the running agent signs with that key for anything its policy doesn't deny. Requests from a forwarded agent still prompt, and `deny` still refuses. `icloud-ssh-agent lock work` ends the window early, and `icloud-ssh-agent lock` locks every key. The unlock applies only to that Mac and lasts only until the agent restarts.
+
 When an SSH client sends a session binding, the agent checks login requests against that session. It looks up the host key in `known_hosts` for the prompt and falls back to the key's fingerprint if there's no match. Connections marked as forwarded in a session binding require a fresh approval for any permitted signature. With forwarding that doesn't send a binding, the agent applies the usual policy. Under launchd, every signing decision goes to the macOS unified log. Run `icloud-ssh-agent logs` to see the last day, `logs -f` to follow, or `logs --last 2h` for a different window. In Console.app, filter on the subsystem `li.lds.icloud-ssh-agent`.
 
 ### Manage keys

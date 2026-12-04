@@ -53,10 +53,31 @@ type Agent struct {
 
 	mu       sync.Mutex
 	approved map[string]time.Time // key fingerprint + purpose -> last approval
+	unlocked map[string]unlock    // key fingerprint -> unlock window
 }
+
+// unlock is a window in which a key signs without prompting.
+type unlock struct{ from, until time.Time }
 
 // ReuseWindow is how long a prompt-5m approval lasts.
 const ReuseWindow = 5 * time.Minute
+
+// MaxUnlock is the longest a key can be unlocked for.
+const MaxUnlock = 8 * time.Hour
+
+// Agent protocol extensions for the icloud-ssh-agent CLI. Contents are
+// LockRequest.
+const (
+	ExtUnlock = "unlock@lds.li"
+	ExtLock   = "lock@lds.li"
+)
+
+// LockRequest is the contents of ExtUnlock and ExtLock. Seconds is the unlock
+// duration; ExtLock ignores it, and an empty Name there locks every key.
+type LockRequest struct {
+	Name    string
+	Seconds uint32
+}
 
 // maxBindings matches OpenSSH's limit on session-bind hops per connection.
 const maxBindings = 16
@@ -137,6 +158,15 @@ func (a *Agent) authorize(k Key, r Request) error {
 		return ErrDenied
 	}
 
+	// An unlocked key signs anything its policy doesn't deny, but never for
+	// a forwarded agent: those always prompt.
+	if !r.Forwarded {
+		if until, ok := a.unlockedUntil(k.Public); ok {
+			log.Info("signed while unlocked", "until", until.Format(time.RFC3339))
+			return nil
+		}
+	}
+
 	cacheKey := ssh.FingerprintSHA256(k.Public) + "|" + string(purpose)
 	if action == ActionPrompt5m && a.fresh(cacheKey) {
 		log.Info("signed within approval window")
@@ -175,6 +205,65 @@ func (a *Agent) fresh(cacheKey string) bool {
 	defer a.mu.Unlock()
 	t, ok := a.approved[cacheKey]
 	return ok && a.now().Sub(t) < ReuseWindow && !a.now().Before(t)
+}
+
+// unlockedUntil reports whether k is unlocked now, and until when. A clock
+// that moved backwards ends the window.
+func (a *Agent) unlockedUntil(k ssh.PublicKey) (time.Time, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	u, ok := a.unlocked[ssh.FingerprintSHA256(k)]
+	now := a.now()
+	return u.until, ok && now.Before(u.until) && !now.Before(u.from)
+}
+
+// unlock lets k sign without prompting for d, after the user approves.
+func (a *Agent) unlock(k Key, d time.Duration, requester string) error {
+	log := a.logger().With("key", k.Name, "duration", d.String(), "requester", requester)
+	a.promptMu.Lock()
+	defer a.promptMu.Unlock()
+	if a.Prompter == nil {
+		log.Warn("unlock denied: no prompter")
+		return ErrDenied
+	}
+	reason := fmt.Sprintf("unlock “%s” to sign without asking for %s", k.Name, d)
+	if requester != "" {
+		reason += " (requested by " + requester + ")"
+	}
+	if err := a.Prompter.Confirm(reason); err != nil {
+		log.Warn("unlock refused", "err", err)
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unlocked == nil {
+		a.unlocked = map[string]unlock{}
+	}
+	now := a.now()
+	a.unlocked[ssh.FingerprintSHA256(k.Public)] = unlock{from: now, until: now.Add(d)}
+	log.Info("unlocked", "until", now.Add(d).Format(time.RFC3339))
+	return nil
+}
+
+// lock ends the unlock window of k, or of every key if k is nil.
+func (a *Agent) lock(k *Key) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// prompt-5m approvals end too: after lock, the next request prompts.
+	if k == nil {
+		a.unlocked = nil
+		a.approved = nil
+		a.logger().Info("locked all keys")
+		return
+	}
+	fp := ssh.FingerprintSHA256(k.Public)
+	delete(a.unlocked, fp)
+	for key := range a.approved {
+		if strings.HasPrefix(key, fp+"|") {
+			delete(a.approved, key)
+		}
+	}
+	a.logger().Info("locked", "key", k.Name)
 }
 
 func (a *Agent) reason(k Key, r Request) string {
@@ -311,7 +400,15 @@ func (c *conn) find(key ssh.PublicKey) (Key, error) {
 }
 
 func (c *conn) Extension(extensionType string, contents []byte) ([]byte, error) {
-	if extensionType != "session-bind@openssh.com" {
+	switch extensionType {
+	case ExtUnlock, ExtLock:
+		if err := c.lockExtension(extensionType, contents); err != nil {
+			c.a.logger().Warn("denied", "extension", extensionType, "requester", c.requester, "err", err)
+			return nil, err
+		}
+		return []byte{agentSuccess}, nil
+	case "session-bind@openssh.com":
+	default:
 		return nil, agent.ErrExtensionUnsupported
 	}
 	b, err := parseSessionBind(contents)
@@ -328,6 +425,55 @@ func (c *conn) Extension(extensionType string, contents []byte) ([]byte, error) 
 	}
 	c.bindings = append(c.bindings, b)
 	return nil, nil
+}
+
+// SSH_AGENT_SUCCESS, the reply to a handled extension.
+const agentSuccess = 6
+
+func (c *conn) lockExtension(typ string, contents []byte) error {
+	// The CLI talks to the agent directly. A connection bound to an SSH
+	// session is ssh, or a remote host using a forwarded agent: neither may
+	// unlock keys.
+	if len(c.bindings) > 0 {
+		return fmt.Errorf("%w: lock and unlock are refused on a session-bound connection", ErrDenied)
+	}
+	var req LockRequest
+	if err := ssh.Unmarshal(contents, &req); err != nil {
+		return fmt.Errorf("%s: %w", typ, err)
+	}
+	if typ == ExtLock && req.Name == "" {
+		c.a.lock(nil)
+		return nil
+	}
+	keys, err := c.a.Store.Keys()
+	if err != nil {
+		return err
+	}
+	var k *Key
+	for i := range keys {
+		if keys[i].Name == req.Name {
+			k = &keys[i]
+		}
+	}
+	if k == nil {
+		return fmt.Errorf("no key named %q", req.Name)
+	}
+	if typ == ExtLock {
+		c.a.lock(k)
+		return nil
+	}
+	d := time.Duration(req.Seconds) * time.Second
+	if d <= 0 || d > MaxUnlock {
+		return fmt.Errorf("unlock for %s: want between 1s and %s", d, MaxUnlock)
+	}
+	if k.Archived {
+		return fmt.Errorf("key %q is archived", k.Name)
+	}
+	// Refuse a key stored under several names, as signing would.
+	if _, err := c.find(k.Public); err != nil {
+		return err
+	}
+	return c.a.unlock(*k, d, c.requester)
 }
 
 func rsaAlgorithm(flags agent.SignatureFlags) string {

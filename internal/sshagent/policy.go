@@ -74,6 +74,17 @@ func (p Policy) Decide(r Request) Action {
 	return a
 }
 
+// Prompts reports whether any purpose prompts, so unlocking the key would
+// change anything.
+func (p Policy) Prompts() bool {
+	for _, a := range p {
+		if a == ActionPrompt || a == ActionPrompt5m {
+			return true
+		}
+	}
+	return false
+}
+
 // ParsePolicy parses "git=allow,ssh=prompt". Unlisted purposes are denied.
 func ParsePolicy(s string) (Policy, error) {
 	p := Policy{}
