@@ -606,3 +606,41 @@ func TestDuplicateKeyDenied(t *testing.T) {
 		t.Fatal("read secret or prompted for an ambiguous key")
 	}
 }
+
+// TestCompositeKey serves an ssh-mldsa44-ed25519 key through the agent
+// protocol: listing, userauth and SSHSIG signatures.
+func TestCompositeKey(t *testing.T) {
+	priv, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, Policy{PurposeSSH: ActionAllow, PurposeGit: ActionAllow})
+	h.signer = s
+	h.store.keys[0].Public = s.PublicKey()
+	h.store.signers["work"] = s
+	c := h.client(t)
+
+	keys, err := c.List()
+	if err != nil || len(keys) != 1 || keys[0].Format != ssh.KeyAlgoMLDSA44Ed25519 {
+		t.Fatalf("List = %v, %v", keys, err)
+	}
+	for _, data := range [][]byte{
+		userAuthData([]byte("session"), "git", s.PublicKey(), nil),
+		sshsigData("git"),
+	} {
+		sig, err := c.Sign(s.PublicKey(), data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sig.Format != ssh.KeyAlgoMLDSA44Ed25519 {
+			t.Fatalf("signature format = %s", sig.Format)
+		}
+		if err := s.PublicKey().Verify(data, sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

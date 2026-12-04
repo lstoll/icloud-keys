@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -85,11 +86,36 @@ func ValidateName(name string) error {
 
 func label(name string) string { return fmt.Sprintf("icloud-ssh-agent (%s)", name) }
 
-// Generate creates a new Ed25519 key.
-func (s *Store) Generate(name string, policy sshagent.Policy) (sshagent.Key, error) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return sshagent.Key{}, err
+// Key types Generate creates.
+const (
+	TypeEd25519        = "ed25519"
+	TypeMLDSA44Ed25519 = "mldsa44-ed25519" // ssh-mldsa44-ed25519, OpenSSH 10.6+
+)
+
+// KeyTypes lists the types Generate accepts.
+var KeyTypes = []string{TypeEd25519, TypeMLDSA44Ed25519}
+
+// DefaultKeyType is the type generate creates when none is given.
+const DefaultKeyType = TypeEd25519
+
+// Generate creates a new key of typ, one of KeyTypes.
+func (s *Store) Generate(name, typ string, policy sshagent.Policy) (sshagent.Key, error) {
+	var priv any
+	switch typ {
+	case TypeEd25519:
+		_, k, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return sshagent.Key{}, err
+		}
+		priv = k
+	case TypeMLDSA44Ed25519:
+		k, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+		if err != nil {
+			return sshagent.Key{}, err
+		}
+		priv = k
+	default:
+		return sshagent.Key{}, fmt.Errorf("unknown key type %q (want one of %s)", typ, strings.Join(KeyTypes, ", "))
 	}
 	return s.add(name, priv, policy)
 }
