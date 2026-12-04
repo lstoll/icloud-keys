@@ -1,17 +1,15 @@
 # icloud-keys
 
-- [`age-plugin-icloud`](#age-plugin-icloud) lets me decrypt [age](https://age-encryption.org) files on any of my Macs without copying a private key around.
-- [`icloud-ssh-agent`](#icloud-ssh-agent) syncs SSH keys the same way. I can sign Git commits without a prompt and still require Touch ID for SSH logins.
+Two macOS tools that keep private keys in iCloud Keychain so they sync across your Macs without copying key files around:
 
-I built these for my homelab, with a fair bit of AI help. They haven't had a thorough security review.
+- [`age-plugin-icloud`](#age-plugin-icloud) — an [age](https://age-encryption.org) plugin for encrypting and decrypting files.
+- [`icloud-ssh-agent`](#icloud-ssh-agent) — an SSH agent with per-key Touch ID policies (e.g. sign Git commits silently, prompt for SSH logins).
 
-Each tool ships as a signed macOS app with its own Keychain access group. Both store exportable private keys in iCloud Keychain. The apps enforce their own Touch ID policies because synced Keychain items can't require it directly. Software with access to an item can read the key and change its policy.
+Each tool ships as a signed macOS app with its own Keychain access group, so other processes can't read its keys—and unless you explicitly export them, private keys never leave the app. Storage and sync work much like iCloud Passkeys (end-to-end encrypted software keys in iCloud Keychain, not hardware-bound to the Secure Enclave), except Touch ID policies are enforced by the app itself rather than macOS.
 
 ## Install
 
-You'll need an Apple silicon Mac running macOS 14 or later, signed in to your Apple Account with iCloud Keychain enabled.
-
-With Homebrew, install whichever tool you need. The SSH cask needs a tagged SSH agent release.
+Requires an Apple silicon Mac running macOS 14+ with iCloud Keychain enabled.
 
 ```sh
 brew tap lstoll/tap
@@ -20,9 +18,7 @@ brew install --cask age-plugin-icloud
 brew install --cask icloud-ssh-agent
 ```
 
-For a manual install, download the zip for your tool and move the `.app` to `/Applications`. Release tags start with `age-plugin-icloud-v` or `icloud-ssh-agent-v`. The original age release is tagged `v0.1.0`. [Releases](https://github.com/lstoll/icloud-keys/releases)
-
-Symlink the command into a directory on your `PATH`. Keep the executable inside the signed app bundle so it can access iCloud Keychain.
+Or grab the `.zip` from [Releases](https://github.com/lstoll/icloud-keys/releases), drop the `.app` in `/Applications`, and symlink the binary into your `PATH` (keep the binary inside the `.app` bundle so it retains Keychain access):
 
 ```sh
 ln -s /Applications/age-plugin-icloud.app/Contents/MacOS/age-plugin-icloud /usr/local/bin/
@@ -31,63 +27,71 @@ ln -s /Applications/icloud-ssh-agent.app/Contents/MacOS/icloud-ssh-agent /usr/lo
 
 ## age-plugin-icloud
 
-Generate the identity once. The name defaults to `default` and the decryption policy defaults to `5m`.
+Generate an identity once (defaults to name `default`, access control `5m`):
 
 ```sh
 mkdir -p ~/.age
 age-plugin-icloud --generate > ~/.age/icloud.txt
 ```
 
-That file contains a reference to the Keychain item and the public `age1pq1...` recipient in a comment. The ML-KEM-768/X25519 private key stays in Keychain. To recreate the file after the key has synced to another Mac, run `mkdir -p ~/.age` and `age-plugin-icloud --list --name default > ~/.age/icloud.txt`.
+`~/.age/icloud.txt` only holds a pointer to the Keychain item plus the public `age1pq1...` recipient in a comment — the ML-KEM-768/X25519 private key stays in iCloud Keychain. On another Mac, recreate the file with:
 
-Pick an access mode when you generate an identity, for example `age-plugin-icloud --generate --name work --access-control=everyTime`.
+```sh
+mkdir -p ~/.age
+age-plugin-icloud --list --name default > ~/.age/icloud.txt
+```
 
-| Mode | Decryption |
-| --- | --- |
-| `none` | No prompt |
-| `everyTime` | Ask for Touch ID or your Mac password each time you run age |
-| `5m` | Reuse a recent approval on this Mac. A recent Touch ID unlock can also count. |
-
-Anyone with the public recipient can encrypt with age 1.3.2 or later. Run `age -r age1pq1... -o secret.age file`, substituting your full recipient. On a Mac with the plugin installed, you can use the identity file in both directions.
+Encrypt and decrypt with `age` (1.3.2+ for post-quantum recipients):
 
 ```sh
 age -e -i ~/.age/icloud.txt -o secret.age file
 age -d -i ~/.age/icloud.txt -o file.decrypted secret.age
 ```
 
-You can also use `-j icloud` in place of `-i ~/.age/icloud.txt`. It encrypts to `default` and tries all stored identities when decrypting.
+You can also pass `-j icloud` instead of `-i ~/.age/icloud.txt` to encrypt to `default` and try all stored identities when decrypting. Anyone with the `age1pq1...` public recipient can encrypt to you without the plugin (`age -r age1pq1...`).
 
-`--set-access-control` and `--export` were added after v0.1.0 and always ask for approval. Export prints the private key in age's native format. Use a new filename for the export.
+### Access control
+
+Set `--access-control` when generating (e.g. `age-plugin-icloud --generate --name work --access-control=everyTime`) or update it later:
+
+| Mode | Behavior |
+| --- | --- |
+| `none` | No prompt |
+| `everyTime` | Prompt for Touch ID / password on every decrypt |
+| `5m` | Prompt, then reuse approval for 5 minutes on this Mac (a recent Touch ID unlock also counts) |
+
+### Managing identities
 
 ```sh
 age-plugin-icloud --list
 age-plugin-icloud --set-access-control --name work --access-control=everyTime
 (umask 077; age-plugin-icloud --export --name work > work.key)
+age-plugin-icloud --delete --name work
+age-plugin-icloud --logs            # --follow, --last 2h
 ```
 
-`age-plugin-icloud --delete --name work` removes the identity from iCloud Keychain and syncs that deletion to your other devices.
-
-Every decrypt, export, and access-control change goes to the macOS unified log, with the program that ran the plugin (for example `age (from sops)`) and whether Touch ID was needed. Run `age-plugin-icloud --logs` to see the last day, or add `--follow` or `--last 2h`.
+`--set-access-control` and `--export` always prompt for Touch ID. `--delete` removes the key from iCloud Keychain across all your devices. All decrypts, exports, and policy changes are written to the macOS unified log.
 
 ## icloud-ssh-agent
 
-### Set up
+### Setup
+
+Register the agent as a login item, generate a key, and grab its public half:
 
 ```sh
 icloud-ssh-agent install
 icloud-ssh-agent generate work
-icloud-ssh-agent status
 icloud-ssh-agent public-key work
 ```
 
-`install` registers the agent as a login item. If macOS asks for approval, go to System Settings → General → Login Items. Add the public key to the server or Git host you want to log in to, then point SSH at the agent in `~/.ssh/config`.
+If macOS asks for approval, allow it in **System Settings → General → Login Items**. Then point SSH at the agent in `~/.ssh/config`:
 
 ```sshconfig
 Host *
   IdentityAgent ~/.ssh/icloud-ssh-agent.sock
 ```
 
-To sign Git commits, add the public key as a signing key with your Git host too. Put the `export` line in your shell profile so `ssh-keygen`, which Git uses to sign, can find the agent. Point Git at the public key file: the agent holds the private half.
+For Git commit signing, export `SSH_AUTH_SOCK` in your shell profile and point Git at the `.pub` file:
 
 ```sh
 export SSH_AUTH_SOCK="$HOME/.ssh/icloud-ssh-agent.sock"
@@ -98,7 +102,7 @@ git config --global user.signingkey ~/.ssh/work.pub
 git config --global commit.gpgsign true
 ```
 
-The same file picks which key a host gets in `~/.ssh/config`:
+You can use the same `.pub` file to pin a key to a host in `~/.ssh/config`:
 
 ```sshconfig
 Host github.com
@@ -106,41 +110,68 @@ Host github.com
   IdentitiesOnly yes
 ```
 
-### Signing policy
+### Key types
 
-Each key has its own policy. By default, the agent allows signatures in the `git` namespace and prompts for SSH logins and other `ssh-keygen -Y sign` namespaces.
+`generate` creates a post-quantum `ssh-mldsa44-ed25519` key by default. This requires **OpenSSH 10.6+ on both ends** — the `ssh` bundled with macOS (10.5) doesn't support it yet, so you'll need e.g. `brew install openssh`. For hosts that don't support ML-DSA yet, pass `--type ecdsa-p384`.
 
-| Purpose | What it covers | Default |
+You can also import existing OpenSSH or PEM keys (Ed25519, ECDSA, RSA, or `ssh-mldsa44-ed25519`):
+
+```sh
+icloud-ssh-agent import legacy ~/.ssh/id_ed25519
+```
+
+Pass `-` as the path to read from stdin.
+
+### Policies and temporary unlocks
+
+Each key has a policy mapping a purpose to an action:
+
+| Purpose | Covers | Default |
 | --- | --- | --- |
 | `ssh` | SSH logins | `prompt` |
-| `git` | SSH signatures in the `git` namespace | `allow` |
-| `sign` | SSH signatures in other namespaces | `prompt` |
+| `git` | Git commit/tag signing (`git` namespace) | `allow` |
+| `sign` | Other `ssh-keygen -Y sign` namespaces | `prompt` |
 
-Use `allow` to sign immediately, `prompt` to ask each time, `prompt-5m` to reuse approval for the same key and purpose for five minutes, or `deny` to refuse. The agent also refuses unlisted purposes and requests it can't classify.
+Actions are `allow`, `prompt`, `prompt-5m` (5-minute reuse per key and purpose), and `deny`. Unlisted purposes and unclassifiable requests are denied. Forwarded agent connections always prompt.
 
-To stop the prompts for a while, run `icloud-ssh-agent unlock work --for 30m`. The default is 10 minutes and the maximum is 8 hours. After one approval, the running agent signs with that key for anything its policy doesn't deny. Requests from a forwarded agent still prompt, and `deny` still refuses. `icloud-ssh-agent lock work` ends the window early, and `icloud-ssh-agent lock` locks every key. The unlock applies only to that Mac and lasts only until the agent restarts.
+Change a policy with `set-policy` (always prompts for Touch ID):
 
-Add `--host github.com` to limit an unlock to SSH logins to that host, including `git push` and `git pull` over SSH. Git commit signing and other signatures still prompt. Repeat `--host` for more hosts. A host can be a name or an IP address, optionally with a port like `box:2222`, and must already be in `known_hosts`. The agent matches the server's host key, not its name, so a spoofed DNS record or reused IP address can't take over the unlock. Logins where the agent can't tell which host is on the other end, for example from an SSH client older than OpenSSH 8.9, still prompt.
+```sh
+icloud-ssh-agent set-policy work git=allow,ssh=prompt-5m
+```
 
-When an SSH client sends a session binding, the agent checks login requests against that session. It looks up the host key in `known_hosts` for the prompt and falls back to the key's fingerprint if there's no match. Connections marked as forwarded in a session binding require a fresh approval for any permitted signature. With forwarding that doesn't send a binding, the agent applies the usual policy. Under launchd, every signing decision goes to the macOS unified log. Run `icloud-ssh-agent logs` to see the last day, `logs -f` to follow, or `logs --last 2h` for a different window. In Console.app, filter on the subsystem `li.lds.icloud-ssh-agent`.
+If you're doing a burst of SSH work and want to skip prompts for a while, unlock a key on this Mac (default 10m, max 8h):
 
-### Manage keys
+```sh
+icloud-ssh-agent unlock work --for 30m
+icloud-ssh-agent unlock work --for 30m --host github.com
+icloud-ssh-agent lock work          # or `lock` for all keys
+```
+
+`--host` (repeatable, accepts `host` or `host:port`) limits the unlock to SSH logins to hosts already in your `known_hosts`, matching by host key rather than hostname. `deny` rules and forwarded connections still apply, and unlocks clear if the agent restarts.
+
+### Managing keys and logs
 
 ```sh
 icloud-ssh-agent list
-icloud-ssh-agent import work-existing ~/.ssh/id_ed25519
-icloud-ssh-agent set-policy work git=allow,ssh=prompt-5m
+icloud-ssh-agent archive work       # stop offering/signing everywhere, keep in Keychain
+icloud-ssh-agent unarchive work     # prompts for Touch ID
 (umask 077; icloud-ssh-agent export work > work.pem)
+icloud-ssh-agent delete work        # removes from iCloud Keychain on all devices
+icloud-ssh-agent status
+icloud-ssh-agent logs               # -f to follow, --last 2h
+icloud-ssh-agent uninstall          # removes login item, keeps keys
 ```
 
-You can pass `--policy` to `generate` or `import`. Generation creates a post-quantum `ssh-mldsa44-ed25519` key, which combines ML-DSA-44 with Ed25519 and stays secure as long as either half holds. Both the SSH client and the server must run OpenSSH 10.6 or later. The `ssh` that ships with macOS (OpenSSH 10.5) supports only an earlier draft, `ssh-mldsa44-ed25519@openssh.com`, so it can't use these keys; install a newer OpenSSH, for example with `brew install openssh`. For hosts that don't support it yet, pass `--type ecdsa-p384` for an `ecdsa-sha2-nistp384` key. Generation doesn't offer Ed25519 or other 256-bit curves on their own. Import accepts OpenSSH or PEM private keys (Ed25519, ECDSA, RSA, or `ssh-mldsa44-ed25519`), prompts if the key is encrypted, and leaves the source file in place. Use `-` as the filename to read from stdin.
+## Building from source
 
-To retire a key without losing it, run `icloud-ssh-agent archive work`. The agent stops offering or signing with the key on every device, but it stays in iCloud Keychain, shows as `archived` in `list`, and can still be exported. `icloud-ssh-agent unarchive work` puts it back into use and requires approval.
+Requires Xcode (or Command Line Tools) and a provisioning profile for `li.lds.age-plugin-icloud` or `li.lds.icloud-ssh-agent`:
 
-Changing a policy or exporting a key requires approval. Use a new filename for the export. `icloud-ssh-agent delete work` removes the key from iCloud Keychain and syncs that deletion to your other devices. `icloud-ssh-agent uninstall` removes the login item and leaves your keys in iCloud Keychain.
+```sh
+TOOL=age-plugin-icloud ./scripts/sign.sh
+TOOL=icloud-ssh-agent ./scripts/sign.sh
+```
 
-## Build from source
+For signed, notarized release zips, run `./scripts/dist.sh` with Developer ID and notarization credentials configured.
 
-Run `TOOL=age-plugin-icloud ./scripts/sign.sh` or `TOOL=icloud-ssh-agent ./scripts/sign.sh` to build an app with your Apple Development signing identity. Building `icloud-ssh-agent` needs Xcode or its command line tools, because it uses cgo for the unified log. You'll need a provisioning profile for the matching bundle ID (`li.lds.age-plugin-icloud` or `li.lds.icloud-ssh-agent`).
-
-With Developer ID and notarization credentials configured, run `./scripts/dist.sh` with the same `TOOL` to sign, notarize, and zip the app. The release workflow builds each tool from its own version tags. To release, push a tag such as `age-plugin-icloud-v1.2.3`, or publish a release with that new tag in the GitHub UI. Either way, the workflow attaches the signed zip and updates the Homebrew cask.
+To run and test local builds of either tool next to an installed release, see [DEVELOPMENT.md](DEVELOPMENT.md).
