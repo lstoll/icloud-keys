@@ -7,7 +7,9 @@ package sshstore
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -86,30 +88,34 @@ func ValidateName(name string) error {
 
 func label(name string) string { return fmt.Sprintf("icloud-ssh-agent (%s)", name) }
 
-// Key types Generate creates.
+// Key types Generate creates. Ed25519 is left out: a 256-bit curve on its
+// own. Existing Ed25519 keys can still be imported.
 const (
-	TypeEd25519        = "ed25519"
-	TypeMLDSA44Ed25519 = "mldsa44-ed25519" // ssh-mldsa44-ed25519, OpenSSH 10.6+
+	// TypeMLDSA44Ed25519 is ssh-mldsa44-ed25519, post-quantum and secure if
+	// either half holds. It needs OpenSSH 10.6 or later.
+	TypeMLDSA44Ed25519 = "mldsa44-ed25519"
+	// TypeECDSAP384 is ecdsa-sha2-nistp384, for peers without ML-DSA.
+	TypeECDSAP384 = "ecdsa-p384"
 )
 
 // KeyTypes lists the types Generate accepts.
-var KeyTypes = []string{TypeEd25519, TypeMLDSA44Ed25519}
+var KeyTypes = []string{TypeMLDSA44Ed25519, TypeECDSAP384}
 
 // DefaultKeyType is the type generate creates when none is given.
-const DefaultKeyType = TypeEd25519
+const DefaultKeyType = TypeMLDSA44Ed25519
 
 // Generate creates a new key of typ, one of KeyTypes.
 func (s *Store) Generate(name, typ string, policy sshagent.Policy) (sshagent.Key, error) {
 	var priv any
 	switch typ {
-	case TypeEd25519:
-		_, k, err := ed25519.GenerateKey(rand.Reader)
+	case TypeMLDSA44Ed25519:
+		k, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
 		if err != nil {
 			return sshagent.Key{}, err
 		}
 		priv = k
-	case TypeMLDSA44Ed25519:
-		k, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	case TypeECDSAP384:
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if err != nil {
 			return sshagent.Key{}, err
 		}

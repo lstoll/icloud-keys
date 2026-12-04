@@ -2,6 +2,7 @@ package sshstore
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -87,8 +89,8 @@ func newStore() (*Store, *memBackend, *confirmer) {
 
 func TestGenerateSignAndList(t *testing.T) {
 	for typ, algo := range map[string]string{
-		TypeEd25519:        ssh.KeyAlgoED25519,
 		TypeMLDSA44Ed25519: ssh.KeyAlgoMLDSA44Ed25519,
+		TypeECDSAP384:      ssh.KeyAlgoECDSA384,
 	} {
 		t.Run(typ, func(t *testing.T) {
 			s, b, c := newStore()
@@ -117,7 +119,7 @@ func TestGenerateSignAndList(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if sig.Format != algo {
+			if !strings.HasPrefix(sig.Format, algo) {
 				t.Fatalf("signature format = %s", sig.Format)
 			}
 			if err := k.Public.Verify([]byte("data"), sig); err != nil {
@@ -140,15 +142,17 @@ func TestGenerateSignAndList(t *testing.T) {
 	if _, err := s.Generate("bad name", DefaultKeyType, sshagent.DefaultPolicy()); err == nil {
 		t.Fatal("accepted bad name")
 	}
-	if _, err := s.Generate("x", "dsa", sshagent.DefaultPolicy()); err == nil {
-		t.Fatal("accepted unknown key type")
+	for _, typ := range []string{"ed25519", "dsa"} {
+		if _, err := s.Generate("x", typ, sshagent.DefaultPolicy()); err == nil {
+			t.Fatalf("accepted key type %q", typ)
+		}
 	}
 }
 
 func TestImport(t *testing.T) {
 	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	rk, _ := rsa.GenerateKey(rand.Reader, 2048)
-	ed, _ := newStoreKey(t)
+	_, ed, _ := ed25519.GenerateKey(rand.Reader)
 	comp, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
 	if err != nil {
 		t.Fatal(err)
@@ -203,20 +207,6 @@ func TestImport(t *testing.T) {
 			t.Fatal("imported with wrong passphrase")
 		}
 	})
-}
-
-func newStoreKey(t *testing.T) (any, ssh.PublicKey) {
-	t.Helper()
-	s, b, _ := newStore()
-	if _, err := s.Generate("tmp", TypeEd25519, sshagent.DefaultPolicy()); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := ssh.ParseRawPrivateKey(b.items["tmp"].secret)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, _ := ssh.NewSignerFromKey(raw)
-	return raw, signer.PublicKey()
 }
 
 func TestSetPolicyAndExportPrompt(t *testing.T) {
