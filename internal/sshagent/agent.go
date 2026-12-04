@@ -21,6 +21,8 @@ type Key struct {
 	Name   string
 	Public ssh.PublicKey
 	Policy Policy
+	// Archived keys are kept but never offered or used for signing.
+	Archived bool
 }
 
 // Store provides keys. Signer is only called after the policy allows a
@@ -214,6 +216,9 @@ func (c *conn) List() ([]*agent.Key, error) {
 	}
 	out := make([]*agent.Key, 0, len(keys))
 	for _, k := range keys {
+		if k.Archived {
+			continue
+		}
 		out = append(out, &agent.Key{Format: k.Public.Type(), Blob: k.Public.Marshal(), Comment: k.Name})
 	}
 	return out, nil
@@ -284,7 +289,7 @@ func (c *conn) find(key ssh.PublicKey) (Key, error) {
 	want := key.Marshal()
 	var found []Key
 	for _, k := range keys {
-		if bytes.Equal(k.Public.Marshal(), want) {
+		if !k.Archived && bytes.Equal(k.Public.Marshal(), want) {
 			found = append(found, k)
 		}
 	}
@@ -296,12 +301,13 @@ func (c *conn) find(key ssh.PublicKey) (Key, error) {
 	}
 	// The same key under several names (e.g. imported on two Macs) has
 	// several policies; picking one would let the loosest win. Refuse.
+	// Archiving all but one resolves it.
 	names := make([]string, len(found))
 	for i, k := range found {
 		names[i] = k.Name
 	}
 	c.a.logger().Warn("denied: key stored under several names", "names", names)
-	return Key{}, fmt.Errorf("%w: key is stored under several names (%s); delete all but one", ErrDenied, strings.Join(names, ", "))
+	return Key{}, fmt.Errorf("%w: key is stored under several names (%s); delete or archive all but one", ErrDenied, strings.Join(names, ", "))
 }
 
 func (c *conn) Extension(extensionType string, contents []byte) ([]byte, error) {

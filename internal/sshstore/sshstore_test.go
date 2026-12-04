@@ -255,6 +255,60 @@ func TestSetPolicyAndExportPrompt(t *testing.T) {
 	}
 }
 
+func TestArchive(t *testing.T) {
+	s, b, c := newStore()
+	if _, err := s.Generate("old", DefaultKeyType, sshagent.DefaultPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	label := b.items["old"].Label
+	if changed, err := s.Archive("old"); err != nil || !changed {
+		t.Fatalf("Archive = %v, %v", changed, err)
+	}
+	if changed, err := s.Archive("old"); err != nil || changed {
+		t.Fatalf("Archive again = %v, %v", changed, err)
+	}
+	if _, err := s.Import("dup", b.items["old"].secret, nil, sshagent.DefaultPolicy()); err == nil || !strings.Contains(err.Error(), "archived") {
+		t.Fatalf("importing an archived key again: %v", err)
+	}
+	if len(c.reasons) != 0 {
+		t.Fatal("archive prompted")
+	}
+	keys, err := s.Keys()
+	if err != nil || len(keys) != 1 || !keys[0].Archived {
+		t.Fatalf("Keys after archive = %+v, %v", keys, err)
+	}
+	if keys[0].Policy.String() != sshagent.DefaultPolicy().String() || b.items["old"].Label != label {
+		t.Fatal("archive changed the policy or label")
+	}
+	if _, err := s.Signer("old"); err != nil {
+		t.Fatalf("archived key's secret is gone: %v", err)
+	}
+
+	c.err = errors.New("cancelled")
+	if _, err := s.Unarchive("old"); err == nil {
+		t.Fatal("unarchived without approval")
+	}
+	if k, _ := s.Key("old"); !k.Archived {
+		t.Fatal("refused unarchive still unarchived")
+	}
+	c.err = nil
+	if changed, err := s.Unarchive("old"); err != nil || !changed {
+		t.Fatalf("Unarchive = %v, %v", changed, err)
+	}
+	if changed, err := s.Unarchive("old"); err != nil || changed {
+		t.Fatalf("Unarchive again = %v, %v", changed, err)
+	}
+	if k, _ := s.Key("old"); k.Archived {
+		t.Fatal("still archived")
+	}
+	if len(c.reasons) != 2 {
+		t.Fatalf("prompts = %d, want 2", len(c.reasons))
+	}
+	if _, err := s.Archive("missing"); !errors.Is(err, kc.ErrNotFound) {
+		t.Fatalf("archive missing: %v", err)
+	}
+}
+
 func TestBadItemSkipped(t *testing.T) {
 	s, b, _ := newStore()
 	if _, err := s.Generate("good", DefaultKeyType, sshagent.DefaultPolicy()); err != nil {
