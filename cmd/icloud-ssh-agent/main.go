@@ -21,7 +21,7 @@ const usage = `icloud-ssh-agent keeps SSH keys in iCloud Keychain and serves the
 SSH agent, applying a per-key policy to every signature.
 
 Usage:
-  icloud-ssh-agent generate NAME [--policy POLICY]
+  icloud-ssh-agent generate NAME [--type TYPE] [--policy POLICY]
   icloud-ssh-agent import NAME FILE [--policy POLICY]     (FILE - reads stdin)
   icloud-ssh-agent list
   icloud-ssh-agent public-key NAME
@@ -39,6 +39,10 @@ POLICY is a comma-separated list of purpose=action:
   actions:  allow, prompt (Touch ID each time), prompt-5m, deny
 Unlisted purposes are denied. Requests from a forwarded agent always prompt.
 Default: ` + "git=allow,sign=prompt,ssh=prompt" + `
+
+TYPE is ed25519 or mldsa44-ed25519 (post-quantum ML-DSA-44 combined with
+Ed25519; needs OpenSSH 10.6 or later on both ends).
+Default: ` + sshstore.DefaultKeyType + `
 `
 
 func main() {
@@ -122,6 +126,7 @@ func policyFlag(fs *flag.FlagSet) *string {
 func cmdGenerate(args []string) error {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	pol := policyFlag(fs)
+	typ := fs.String("type", sshstore.DefaultKeyType, "key type")
 	pos, err := parse(fs, args, 1)
 	if err != nil {
 		return err
@@ -134,7 +139,7 @@ func cmdGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	k, err := s.Generate(pos[0], policy)
+	k, err := s.Generate(pos[0], *typ, policy)
 	if err != nil {
 		return err
 	}

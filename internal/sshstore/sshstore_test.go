@@ -86,37 +86,62 @@ func newStore() (*Store, *memBackend, *confirmer) {
 }
 
 func TestGenerateSignAndList(t *testing.T) {
-	s, _, c := newStore()
-	k, err := s.Generate("work", sshagent.DefaultPolicy())
-	if err != nil {
-		t.Fatal(err)
+	for typ, algo := range map[string]string{
+		TypeEd25519:        ssh.KeyAlgoED25519,
+		TypeMLDSA44Ed25519: ssh.KeyAlgoMLDSA44Ed25519,
+	} {
+		t.Run(typ, func(t *testing.T) {
+			s, b, c := newStore()
+			k, err := s.Generate("work", typ, sshagent.DefaultPolicy())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if k.Public.Type() != algo {
+				t.Fatalf("type = %s", k.Public.Type())
+			}
+			keys, err := s.Keys()
+			if err != nil || len(keys) != 1 || keys[0].Name != "work" || keys[0].Policy.String() != sshagent.DefaultPolicy().String() {
+				t.Fatalf("Keys = %+v, %v", keys, err)
+			}
+			if string(keys[0].Public.Marshal()) != string(k.Public.Marshal()) {
+				t.Fatal("listed public key differs from generated key")
+			}
+			signer, err := s.Signer("work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(signer.PublicKey().Marshal()) != string(k.Public.Marshal()) {
+				t.Fatal("stored secret differs from generated key")
+			}
+			sig, err := signer.Sign(rand.Reader, []byte("data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sig.Format != algo {
+				t.Fatalf("signature format = %s", sig.Format)
+			}
+			if err := k.Public.Verify([]byte("data"), sig); err != nil {
+				t.Fatal(err)
+			}
+			// The stored secret re-imports, so export/import round-trips.
+			s2, _, _ := newStore()
+			if _, err := s2.Import("again", b.items["work"].secret, nil, sshagent.DefaultPolicy()); err != nil {
+				t.Fatalf("re-import: %v", err)
+			}
+			if len(c.reasons) != 0 {
+				t.Fatal("generate/list/sign prompted")
+			}
+			if _, err := s.Generate("work", typ, sshagent.DefaultPolicy()); !errors.Is(err, kc.ErrExists) {
+				t.Fatalf("duplicate: %v", err)
+			}
+		})
 	}
-	if k.Public.Type() != ssh.KeyAlgoED25519 {
-		t.Fatalf("type = %s", k.Public.Type())
-	}
-	keys, err := s.Keys()
-	if err != nil || len(keys) != 1 || keys[0].Name != "work" || keys[0].Policy.String() != sshagent.DefaultPolicy().String() {
-		t.Fatalf("Keys = %+v, %v", keys, err)
-	}
-	signer, err := s.Signer("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig, err := signer.Sign(rand.Reader, []byte("data"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := k.Public.Verify([]byte("data"), sig); err != nil {
-		t.Fatal(err)
-	}
-	if len(c.reasons) != 0 {
-		t.Fatal("generate/list/sign prompted")
-	}
-	if _, err := s.Generate("work", sshagent.DefaultPolicy()); !errors.Is(err, kc.ErrExists) {
-		t.Fatalf("duplicate: %v", err)
-	}
-	if _, err := s.Generate("bad name", sshagent.DefaultPolicy()); err == nil {
+	s, _, _ := newStore()
+	if _, err := s.Generate("bad name", DefaultKeyType, sshagent.DefaultPolicy()); err == nil {
 		t.Fatal("accepted bad name")
+	}
+	if _, err := s.Generate("x", "dsa", sshagent.DefaultPolicy()); err == nil {
+		t.Fatal("accepted unknown key type")
 	}
 }
 
@@ -124,14 +149,20 @@ func TestImport(t *testing.T) {
 	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	rk, _ := rsa.GenerateKey(rand.Reader, 2048)
 	ed, _ := newStoreKey(t)
+	comp, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, tc := range map[string]struct {
 		key        any
 		passphrase string
 	}{
-		"ed25519":           {ed, ""},
-		"ecdsa":             {ec, ""},
-		"rsa":               {rk, ""},
-		"ed25519-encrypted": {ed, "hunter2"},
+		"ed25519":                   {ed, ""},
+		"ecdsa":                     {ec, ""},
+		"rsa":                       {rk, ""},
+		"ed25519-encrypted":         {ed, "hunter2"},
+		"mldsa44-ed25519":           {comp, ""},
+		"mldsa44-ed25519-encrypted": {comp, "hunter2"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, _, _ := newStore()
@@ -177,7 +208,7 @@ func TestImport(t *testing.T) {
 func newStoreKey(t *testing.T) (any, ssh.PublicKey) {
 	t.Helper()
 	s, b, _ := newStore()
-	if _, err := s.Generate("tmp", sshagent.DefaultPolicy()); err != nil {
+	if _, err := s.Generate("tmp", TypeEd25519, sshagent.DefaultPolicy()); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := ssh.ParseRawPrivateKey(b.items["tmp"].secret)
@@ -190,7 +221,7 @@ func newStoreKey(t *testing.T) (any, ssh.PublicKey) {
 
 func TestSetPolicyAndExportPrompt(t *testing.T) {
 	s, b, c := newStore()
-	if _, err := s.Generate("work", sshagent.DefaultPolicy()); err != nil {
+	if _, err := s.Generate("work", DefaultKeyType, sshagent.DefaultPolicy()); err != nil {
 		t.Fatal(err)
 	}
 	label := b.items["work"].Label
@@ -236,7 +267,7 @@ func TestSetPolicyAndExportPrompt(t *testing.T) {
 
 func TestBadItemSkipped(t *testing.T) {
 	s, b, _ := newStore()
-	if _, err := s.Generate("good", sshagent.DefaultPolicy()); err != nil {
+	if _, err := s.Generate("good", DefaultKeyType, sshagent.DefaultPolicy()); err != nil {
 		t.Fatal(err)
 	}
 	b.items["bad"] = &memItem{Item: kc.Item{Name: "bad", Attrs: []byte("{nope")}}
@@ -248,7 +279,7 @@ func TestBadItemSkipped(t *testing.T) {
 
 func TestDuplicateKeyRejected(t *testing.T) {
 	s, b, _ := newStore()
-	if _, err := s.Generate("work", sshagent.DefaultPolicy()); err != nil {
+	if _, err := s.Generate("work", DefaultKeyType, sshagent.DefaultPolicy()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Import("again", b.items["work"].secret, nil, sshagent.Policy{sshagent.PurposeSSH: sshagent.ActionAllow}); err == nil {
@@ -315,5 +346,39 @@ func TestImportAEADCiphers(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestImportOpenSSHComposite imports an ssh-mldsa44-ed25519 key made by the
+// real ssh-keygen. It needs OpenSSH 10.6 or later: 10.5 has only the
+// pre-standard ssh-mldsa44-ed25519@openssh.com, which x/crypto doesn't read.
+func TestImportOpenSSHComposite(t *testing.T) {
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen not found")
+	}
+	path := filepath.Join(t.TempDir(), "id")
+	if out, err := exec.Command(keygen, "-q", "-t", ssh.KeyAlgoMLDSA44Ed25519, "-N", "", "-f", path).CombinedOutput(); err != nil {
+		t.Skipf("ssh-keygen can't make %s keys: %v\n%s", ssh.KeyAlgoMLDSA44Ed25519, err, out)
+	}
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine, err := os.ReadFile(path + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _, _, _, err := ssh.ParseAuthorizedKey(pubLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, _ := newStore()
+	k, err := s.Import("k", pemBytes, nil, sshagent.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(k.Public.Marshal()) != string(want.Marshal()) {
+		t.Fatal("imported public key differs from ssh-keygen's")
 	}
 }
