@@ -40,8 +40,8 @@ POLICY is a comma-separated list of purpose=action:
 Unlisted purposes are denied. Requests from a forwarded agent always prompt.
 Default: ` + "git=allow,sign=prompt,ssh=prompt" + `
 
-TYPE is ed25519 or mldsa44-ed25519 (post-quantum ML-DSA-44 combined with
-Ed25519; needs OpenSSH 10.6 or later on both ends).
+TYPE is mldsa44-ed25519 (post-quantum ML-DSA-44 combined with Ed25519; needs
+OpenSSH 10.6 or later on both ends) or ecdsa-p384 (for older peers).
 Default: ` + sshstore.DefaultKeyType + `
 `
 
