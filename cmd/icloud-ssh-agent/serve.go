@@ -45,11 +45,10 @@ func cmdServe(args []string) error {
 		return err
 	}
 	store.Logger = logger
-	home, _ := os.UserHomeDir()
 	a := &sshagent.Agent{
 		Store:    store,
 		Prompter: touchID{},
-		HostName: sshagent.KnownHostsNamer(filepath.Join(home, ".ssh", "known_hosts"), "/etc/ssh/ssh_known_hosts"),
+		HostName: sshagent.KnownHostsNamer(knownHostsFiles()...),
 		Logger:   logger,
 	}
 
@@ -119,6 +118,12 @@ func cmdServe(args []string) error {
 			}
 		}()
 	}
+}
+
+// knownHostsFiles are the files ssh checks host keys against by default.
+func knownHostsFiles() []string {
+	home, _ := os.UserHomeDir()
+	return []string{filepath.Join(home, ".ssh", "known_hosts"), "/etc/ssh/ssh_known_hosts"}
 }
 
 // listen creates the socket, replacing a stale one but refusing to steal a

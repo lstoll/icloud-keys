@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 type fakeStore struct {
@@ -808,4 +809,106 @@ func TestUnlockRefused(t *testing.T) {
 	if h.prompter.count() != before+1 {
 		t.Fatal("a refused unlock left the key unlocked")
 	}
+}
+
+func TestKnownHostKeys(t *testing.T) {
+	gh, gh2, hashed, box, v6 := newSigner(t).PublicKey(), newSigner(t).PublicKey(), newSigner(t).PublicKey(), newSigner(t).PublicKey(), newSigner(t).PublicKey()
+	line := func(hosts string, k ssh.PublicKey) string { return knownhosts.Line([]string{hosts}, k) + "\n" }
+	kh := filepath.Join(t.TempDir(), "known_hosts")
+	must(t, os.WriteFile(kh, []byte(
+		// A key type x/crypto doesn't know, as macOS OpenSSH 10.5 writes.
+		"pq.example ssh-mldsa44-ed25519@openssh.com AAAAH3NzaC1tbGRzYTQ0LWVkMjU1MTlAb3BlbnNzaC5jb20A\n"+
+			"not a valid line\n"+
+			line("github.com", gh)+
+			line("github.com", gh2)+
+			knownhosts.HashHostname("secret.example")+" "+strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hashed)))+"\n"+
+			line("[box.example]:2222", box)+
+			line("10.0.0.1", box)+
+			line("::1", v6),
+	), 0o600))
+	for host, want := range map[string][]ssh.PublicKey{
+		"github.com":         {gh, gh2},
+		"github.com:22":      {gh, gh2},
+		"secret.example":     {hashed},
+		"box.example:2222":   {box},
+		"[box.example]:2222": {box},
+		"10.0.0.1":           {box},
+		"::1":                {v6},
+		"[::1]":              {v6},
+	} {
+		got, err := KnownHostKeys(host, filepath.Join(t.TempDir(), "missing"), kh)
+		if err != nil {
+			t.Errorf("%s: %v", host, err)
+			continue
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: %d keys, want %d", host, len(got), len(want))
+			continue
+		}
+		for i := range want {
+			if string(got[i].Marshal()) != string(want[i].Marshal()) {
+				t.Errorf("%s: key %d differs", host, i)
+			}
+		}
+	}
+	for _, host := range []string{"box.example", "unknown.example"} {
+		if _, err := KnownHostKeys(host, kh); err == nil {
+			t.Errorf("%s: found keys", host)
+		}
+	}
+	if _, err := KnownHostKeys("github.com", filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("no files: no error")
+	}
+}
+
+func TestUnlockHosts(t *testing.T) {
+	h := newHarness(t, Policy{PurposeSSH: ActionPrompt, PurposeGit: ActionPrompt})
+	gh, other := newSigner(t), newSigner(t)
+	h.agent.HostName = func(k ssh.PublicKey) []string {
+		if string(k.Marshal()) == string(gh.PublicKey().Marshal()) {
+			return []string{"github.com"}
+		}
+		return nil
+	}
+	_, err := h.client(t).Extension(ExtUnlock, ssh.Marshal(LockRequest{
+		Name: "work", Seconds: 600, HostKeys: MarshalHostKeys([]ssh.PublicKey{gh.PublicKey()}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "unlock “work” to log in to github.com without asking for 10m0s"; h.prompter.reasons[0] != want {
+		t.Fatalf("reason = %q", h.prompter.reasons[0])
+	}
+	bound := func(host ssh.Signer, sid string) error {
+		t.Helper()
+		c := h.client(t)
+		if _, err := c.Extension("session-bind@openssh.com", sessionBind(t, host, []byte(sid), false)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.Sign(h.signer.PublicKey(), userAuthData([]byte(sid), "git", h.signer.PublicKey(), nil))
+		return err
+	}
+	expectPrompts := func(what string, n int) {
+		t.Helper()
+		if got := h.prompter.count(); got != n {
+			t.Fatalf("%s: prompts = %d, want %d", what, got, n)
+		}
+	}
+
+	must(t, bound(gh, "s1"))
+	expectPrompts("login bound to the unlocked host", 1)
+	// A hostbound request names its host in the signed data, so only that
+	// host would accept the signature.
+	_, err = h.client(t).Sign(h.signer.PublicKey(), userAuthData([]byte("s2"), "git", h.signer.PublicKey(), gh.PublicKey()))
+	must(t, err)
+	expectPrompts("hostbound request for the unlocked host", 1)
+
+	must(t, bound(other, "s3"))
+	expectPrompts("login to another host", 2)
+	_, err = h.client(t).Sign(h.signer.PublicKey(), userAuthData([]byte("s4"), "git", h.signer.PublicKey(), nil))
+	must(t, err)
+	expectPrompts("login to an unknown host", 3)
+	_, err = h.client(t).Sign(h.signer.PublicKey(), sshsigData("git"))
+	must(t, err)
+	expectPrompts("git signature", 4)
 }

@@ -32,7 +32,8 @@ Usage:
   icloud-ssh-agent export NAME                            (asks for Touch ID)
   icloud-ssh-agent archive NAME                           (agent ignores it)
   icloud-ssh-agent unarchive NAME                         (asks for Touch ID)
-  icloud-ssh-agent unlock NAME [--for DURATION]           (asks for Touch ID)
+  icloud-ssh-agent unlock NAME [--for DURATION] [--host HOST]...
+                                                          (asks for Touch ID)
   icloud-ssh-agent lock [NAME]                            (all keys if no NAME)
   icloud-ssh-agent delete NAME
   icloud-ssh-agent install | uninstall | status
@@ -47,6 +48,8 @@ POLICY is a comma-separated list of purpose=action:
 Unlisted purposes are denied. Requests from a forwarded agent always prompt.
 unlock lets the running agent sign with a key without prompting for a while
 (default 10m, max 8h); deny still denies and forwarded requests still prompt.
+With --host (a name or IP from known_hosts, optionally host:port; repeatable),
+only SSH logins to those hosts skip the prompt.
 Default: ` + "git=allow,sign=prompt,ssh=prompt" + `
 
 TYPE is mldsa44-ed25519 (post-quantum ML-DSA-44 combined with Ed25519; needs
@@ -310,9 +313,22 @@ func cmdUnlock(args []string) error {
 	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
 	d := fs.Duration("for", 10*time.Minute, "how long")
 	sock := fs.String("socket", defaultSocket(), "agent socket")
+	var hosts []string
+	fs.Func("host", "limit to SSH logins to this host (repeatable)", func(h string) error {
+		hosts = append(hosts, h)
+		return nil
+	})
 	pos, err := parse(fs, args, 1)
 	if err != nil {
 		return err
+	}
+	var hostKeys []ssh.PublicKey
+	for _, h := range hosts {
+		keys, err := sshagent.KnownHostKeys(h, knownHostsFiles()...)
+		if err != nil {
+			return err
+		}
+		hostKeys = append(hostKeys, keys...)
 	}
 	if *d < time.Second || *d > sshagent.MaxUnlock {
 		return fmt.Errorf("--for %s: want between 1s and %s", *d, sshagent.MaxUnlock)
@@ -332,12 +348,19 @@ func cmdUnlock(args []string) error {
 	if !k.Policy.Prompts() {
 		return fmt.Errorf("%s never prompts (policy %s); unlocking it would change nothing", k.Name, k.Policy)
 	}
-	req := sshagent.LockRequest{Name: k.Name, Seconds: uint32(d.Seconds())}
+	if a := k.Policy[sshagent.PurposeSSH]; len(hosts) > 0 && a != sshagent.ActionPrompt && a != sshagent.ActionPrompt5m {
+		return fmt.Errorf("%s doesn't prompt for SSH logins (policy %s); unlocking it for hosts would change nothing", k.Name, k.Policy)
+	}
+	req := sshagent.LockRequest{Name: k.Name, Seconds: uint32(d.Seconds()), HostKeys: sshagent.MarshalHostKeys(hostKeys)}
 	if err := agentExtension(*sock, sshagent.ExtUnlock, req); err != nil {
 		return fmt.Errorf("unlock %s: %w", k.Name, err)
 	}
 	until := time.Now().Add(*d) // the agent starts the window after Touch ID
-	fmt.Fprintf(os.Stderr, "%s signs without prompting until %s (icloud-ssh-agent lock %s to end it)\n", k.Name, until.Format("15:04"), k.Name)
+	what := "signs"
+	if len(hosts) > 0 {
+		what = "logs in to " + strings.Join(hosts, ", ")
+	}
+	fmt.Fprintf(os.Stderr, "%s %s without prompting until %s (icloud-ssh-agent lock %s to end it)\n", k.Name, what, until.Format("15:04"), k.Name)
 	return nil
 }
 

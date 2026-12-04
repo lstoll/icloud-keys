@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,12 @@ type Agent struct {
 }
 
 // unlock is a window in which a key signs without prompting.
-type unlock struct{ from, until time.Time }
+type unlock struct {
+	from, until time.Time
+	// hosts, if set, limits the unlock to SSH logins to these host key
+	// fingerprints.
+	hosts map[string]bool
+}
 
 // ReuseWindow is how long a prompt-5m approval lasts.
 const ReuseWindow = 5 * time.Minute
@@ -74,9 +80,42 @@ const (
 
 // LockRequest is the contents of ExtUnlock and ExtLock. Seconds is the unlock
 // duration; ExtLock ignores it, and an empty Name there locks every key.
+// HostKeys, from MarshalHostKeys, limits an unlock to SSH logins to those
+// hosts.
 type LockRequest struct {
-	Name    string
-	Seconds uint32
+	Name     string
+	Seconds  uint32
+	HostKeys []byte `ssh:"rest"`
+}
+
+// MarshalHostKeys encodes host keys for LockRequest.HostKeys: each key's wire
+// encoding as an SSH string.
+func MarshalHostKeys(keys []ssh.PublicKey) []byte {
+	var b []byte
+	for _, k := range keys {
+		b = append(b, ssh.Marshal(struct{ Key []byte }{k.Marshal()})...)
+	}
+	return b
+}
+
+func parseHostKeys(b []byte) ([]ssh.PublicKey, error) {
+	var keys []ssh.PublicKey
+	for len(b) > 0 {
+		var msg struct {
+			Key  []byte
+			Rest []byte `ssh:"rest"`
+		}
+		if err := ssh.Unmarshal(b, &msg); err != nil {
+			return nil, fmt.Errorf("host keys: %w", err)
+		}
+		k, err := ssh.ParsePublicKey(msg.Key)
+		if err != nil {
+			return nil, fmt.Errorf("host key: %w", err)
+		}
+		keys = append(keys, k)
+		b = msg.Rest
+	}
+	return keys, nil
 }
 
 // maxBindings matches OpenSSH's limit on session-bind hops per connection.
@@ -161,7 +200,7 @@ func (a *Agent) authorize(k Key, r Request) error {
 	// An unlocked key signs anything its policy doesn't deny, but never for
 	// a forwarded agent: those always prompt.
 	if !r.Forwarded {
-		if until, ok := a.unlockedUntil(k.Public); ok {
+		if until, ok := a.unlockCovers(k.Public, r); ok {
 			log.Info("signed while unlocked", "until", until.Format(time.RFC3339))
 			return nil
 		}
@@ -207,19 +246,43 @@ func (a *Agent) fresh(cacheKey string) bool {
 	return ok && a.now().Sub(t) < ReuseWindow && !a.now().Before(t)
 }
 
-// unlockedUntil reports whether k is unlocked now, and until when. A clock
-// that moved backwards ends the window.
-func (a *Agent) unlockedUntil(k ssh.PublicKey) (time.Time, bool) {
+// unlockCovers reports whether k is unlocked now for r, and until when. A
+// clock that moved backwards ends the window. A host-limited unlock covers
+// only SSH logins whose host key is known (bound to the session, or signed
+// into a hostbound request, which only that host accepts).
+func (a *Agent) unlockCovers(k ssh.PublicKey, r Request) (time.Time, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	u, ok := a.unlocked[ssh.FingerprintSHA256(k)]
 	now := a.now()
-	return u.until, ok && now.Before(u.until) && !now.Before(u.from)
+	if !ok || !now.Before(u.until) || now.Before(u.from) {
+		return time.Time{}, false
+	}
+	if u.hosts == nil {
+		return u.until, true
+	}
+	if r.Kind != KindUserAuth || r.HostKey == nil {
+		return time.Time{}, false
+	}
+	return u.until, u.hosts[ssh.FingerprintSHA256(r.HostKey)]
 }
 
-// unlock lets k sign without prompting for d, after the user approves.
-func (a *Agent) unlock(k Key, d time.Duration, requester string) error {
+// unlock lets k sign without prompting for d, after the user approves. With
+// hosts, only SSH logins to those hosts are covered.
+func (a *Agent) unlock(k Key, d time.Duration, hosts []ssh.PublicKey, requester string) error {
 	log := a.logger().With("key", k.Name, "duration", d.String(), "requester", requester)
+	var allowed map[string]bool
+	var names []string
+	if len(hosts) > 0 {
+		allowed = map[string]bool{}
+		for _, h := range hosts {
+			allowed[ssh.FingerprintSHA256(h)] = true
+			if n := a.hostName(h); !slices.Contains(names, n) {
+				names = append(names, n)
+			}
+		}
+		log = log.With("hosts", strings.Join(names, ","))
+	}
 	a.promptMu.Lock()
 	defer a.promptMu.Unlock()
 	if a.Prompter == nil {
@@ -227,6 +290,9 @@ func (a *Agent) unlock(k Key, d time.Duration, requester string) error {
 		return ErrDenied
 	}
 	reason := fmt.Sprintf("unlock “%s” to sign without asking for %s", k.Name, d)
+	if len(names) > 0 {
+		reason = fmt.Sprintf("unlock “%s” to log in to %s without asking for %s", k.Name, strings.Join(names, ", "), d)
+	}
 	if requester != "" {
 		reason += " (requested by " + requester + ")"
 	}
@@ -240,7 +306,7 @@ func (a *Agent) unlock(k Key, d time.Duration, requester string) error {
 		a.unlocked = map[string]unlock{}
 	}
 	now := a.now()
-	a.unlocked[ssh.FingerprintSHA256(k.Public)] = unlock{from: now, until: now.Add(d)}
+	a.unlocked[ssh.FingerprintSHA256(k.Public)] = unlock{from: now, until: now.Add(d), hosts: allowed}
 	log.Info("unlocked", "until", now.Add(d).Format(time.RFC3339))
 	return nil
 }
@@ -473,7 +539,11 @@ func (c *conn) lockExtension(typ string, contents []byte) error {
 	if _, err := c.find(k.Public); err != nil {
 		return err
 	}
-	return c.a.unlock(*k, d, c.requester)
+	hosts, err := parseHostKeys(req.HostKeys)
+	if err != nil {
+		return err
+	}
+	return c.a.unlock(*k, d, hosts, c.requester)
 }
 
 func rsaAlgorithm(flags agent.SignatureFlags) string {
