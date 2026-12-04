@@ -6,12 +6,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/term"
 	"lds.li/icloud-keys/internal/sshagent"
 	"lds.li/icloud-keys/internal/sshstore"
@@ -29,6 +32,8 @@ Usage:
   icloud-ssh-agent export NAME                            (asks for Touch ID)
   icloud-ssh-agent archive NAME                           (agent ignores it)
   icloud-ssh-agent unarchive NAME                         (asks for Touch ID)
+  icloud-ssh-agent unlock NAME [--for DURATION]           (asks for Touch ID)
+  icloud-ssh-agent lock [NAME]                            (all keys if no NAME)
   icloud-ssh-agent delete NAME
   icloud-ssh-agent install | uninstall | status
   icloud-ssh-agent reload                                 (restart if installed)
@@ -40,6 +45,8 @@ POLICY is a comma-separated list of purpose=action:
             sign (other ssh-keygen -Y signatures)
   actions:  allow, prompt (Touch ID each time), prompt-5m, deny
 Unlisted purposes are denied. Requests from a forwarded agent always prompt.
+unlock lets the running agent sign with a key without prompting for a while
+(default 10m, max 8h); deny still denies and forwarded requests still prompt.
 Default: ` + "git=allow,sign=prompt,ssh=prompt" + `
 
 TYPE is mldsa44-ed25519 (post-quantum ML-DSA-44 combined with Ed25519; needs
@@ -67,6 +74,10 @@ func main() {
 		err = cmdSetPolicy(args)
 	case "export":
 		err = cmdExport(args)
+	case "unlock":
+		err = cmdUnlock(args)
+	case "lock":
+		err = cmdLock(args)
 	case "archive":
 		err = cmdArchive(args, true)
 	case "unarchive":
@@ -105,7 +116,7 @@ func main() {
 var errUsage = errors.New("usage")
 
 // parse parses flags that may appear before, between or after positional
-// arguments, and checks the positional count.
+// arguments, and checks the positional count unless npos is negative.
 func parse(fs *flag.FlagSet, args []string, npos int) ([]string, error) {
 	fs.SetOutput(io.Discard)
 	var pos []string
@@ -119,7 +130,7 @@ func parse(fs *flag.FlagSet, args []string, npos int) ([]string, error) {
 		pos = append(pos, fs.Arg(0))
 		args = fs.Args()[1:]
 	}
-	if len(pos) != npos {
+	if npos >= 0 && len(pos) != npos {
 		return nil, errUsage
 	}
 	return pos, nil
@@ -292,6 +303,83 @@ func cmdArchive(args []string, archive bool) error {
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "%sd %s on all devices\n", verb, pos[0])
+	return nil
+}
+
+func cmdUnlock(args []string) error {
+	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
+	d := fs.Duration("for", 10*time.Minute, "how long")
+	sock := fs.String("socket", defaultSocket(), "agent socket")
+	pos, err := parse(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	if *d < time.Second || *d > sshagent.MaxUnlock {
+		return fmt.Errorf("--for %s: want between 1s and %s", *d, sshagent.MaxUnlock)
+	}
+	// The agent can't say why it refused, so check what we can here.
+	s, err := sshstore.Open()
+	if err != nil {
+		return err
+	}
+	k, err := s.Key(pos[0])
+	if err != nil {
+		return err
+	}
+	if k.Archived {
+		return fmt.Errorf("%s is archived; unarchive it first", k.Name)
+	}
+	if !k.Policy.Prompts() {
+		return fmt.Errorf("%s never prompts (policy %s); unlocking it would change nothing", k.Name, k.Policy)
+	}
+	req := sshagent.LockRequest{Name: k.Name, Seconds: uint32(d.Seconds())}
+	if err := agentExtension(*sock, sshagent.ExtUnlock, req); err != nil {
+		return fmt.Errorf("unlock %s: %w", k.Name, err)
+	}
+	until := time.Now().Add(*d) // the agent starts the window after Touch ID
+	fmt.Fprintf(os.Stderr, "%s signs without prompting until %s (icloud-ssh-agent lock %s to end it)\n", k.Name, until.Format("15:04"), k.Name)
+	return nil
+}
+
+func cmdLock(args []string) error {
+	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
+	sock := fs.String("socket", defaultSocket(), "agent socket")
+	pos, err := parse(fs, args, -1)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return errUsage
+	}
+	var req sshagent.LockRequest
+	if len(pos) == 1 {
+		req.Name = pos[0]
+	}
+	if err := agentExtension(*sock, sshagent.ExtLock, req); err != nil {
+		return fmt.Errorf("lock: %w", err)
+	}
+	if req.Name == "" {
+		fmt.Fprintln(os.Stderr, "locked all keys")
+	} else {
+		fmt.Fprintf(os.Stderr, "locked %s\n", req.Name)
+	}
+	return nil
+}
+
+// agentExtension sends one of the agent's lock extensions to the running
+// agent.
+func agentExtension(sock, typ string, req sshagent.LockRequest) error {
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		return fmt.Errorf("agent not reachable (is it running? see icloud-ssh-agent status): %w", err)
+	}
+	defer c.Close()
+	if _, err := agent.NewClient(c).Extension(typ, ssh.Marshal(req)); err != nil {
+		if errors.Is(err, agent.ErrExtensionUnsupported) {
+			return errors.New("the running agent is too old; run icloud-ssh-agent reload")
+		}
+		return errors.New("the agent refused (Touch ID cancelled, or see icloud-ssh-agent logs)")
+	}
 	return nil
 }
 

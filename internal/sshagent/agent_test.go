@@ -666,3 +666,146 @@ func TestCompositeKey(t *testing.T) {
 		}
 	}
 }
+
+func unlockReq(t *testing.T, c agent.ExtendedAgent, typ, name string, d time.Duration) error {
+	t.Helper()
+	_, err := c.Extension(typ, ssh.Marshal(LockRequest{Name: name, Seconds: uint32(d / time.Second)}))
+	return err
+}
+
+func TestUnlock(t *testing.T) {
+	h := newHarness(t, Policy{PurposeSSH: ActionPrompt, PurposeGit: ActionPrompt5m, PurposeSign: ActionDeny})
+	login := userAuthData([]byte("sid"), "git", h.signer.PublicKey(), nil)
+	sign := func(data []byte) error {
+		t.Helper()
+		_, err := h.client(t).Sign(h.signer.PublicKey(), data)
+		return err
+	}
+
+	if err := unlockReq(t, h.client(t), ExtUnlock, "work", 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.prompter.count(); n != 1 || !strings.Contains(h.prompter.reasons[0], "unlock “work”") {
+		t.Fatalf("unlock prompts = %q", h.prompter.reasons)
+	}
+	for range 3 {
+		if err := sign(login); err != nil {
+			t.Fatal(err)
+		}
+		if err := sign(sshsigData("git")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := h.prompter.count(); n != 1 {
+		t.Fatalf("prompted %d times while unlocked", n)
+	}
+	if err := sign(sshsigData("file")); err == nil {
+		t.Fatal("unlock overrode deny")
+	}
+
+	// Forwarded requests still prompt.
+	c := h.client(t)
+	if _, err := c.Extension("session-bind@openssh.com", sessionBind(t, newSigner(t), []byte("sid"), true)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Sign(h.signer.PublicKey(), sshsigData("git")); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.prompter.count(); n != 2 {
+		t.Fatalf("forwarded request while unlocked: prompts = %d, want 2", n)
+	}
+
+	// The window ends.
+	h.now = h.now.Add(10 * time.Minute)
+	if err := sign(login); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.prompter.count(); n != 3 {
+		t.Fatalf("after expiry: prompts = %d, want 3", n)
+	}
+
+	// lock ends it early, by name or for all keys.
+	for _, name := range []string{"work", ""} {
+		if err := unlockReq(t, h.client(t), ExtUnlock, "work", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := unlockReq(t, h.client(t), ExtLock, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		before := h.prompter.count()
+		if err := sign(login); err != nil {
+			t.Fatal(err)
+		}
+		if h.prompter.count() != before+1 {
+			t.Fatalf("lock %q: signed without prompting", name)
+		}
+	}
+}
+
+func TestLockEndsPrompt5m(t *testing.T) {
+	h := newHarness(t, Policy{PurposeSSH: ActionPrompt5m})
+	data := userAuthData([]byte("sid"), "git", h.signer.PublicKey(), nil)
+	sign := func() {
+		t.Helper()
+		if _, err := h.client(t).Sign(h.signer.PublicKey(), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sign() // prompts, opening the window
+	for _, name := range []string{"work", ""} {
+		before := h.prompter.count()
+		sign()
+		if h.prompter.count() != before {
+			t.Fatal("prompted within the prompt-5m window")
+		}
+		if err := unlockReq(t, h.client(t), ExtLock, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		sign()
+		if h.prompter.count() != before+1 {
+			t.Fatalf("lock %q left the prompt-5m approval in place", name)
+		}
+	}
+}
+
+func TestUnlockRefused(t *testing.T) {
+	h := newHarness(t, Policy{PurposeSSH: ActionPrompt})
+	data := userAuthData([]byte("sid"), "git", h.signer.PublicKey(), nil)
+
+	h.prompter.err = errors.New("cancelled")
+	if err := unlockReq(t, h.client(t), ExtUnlock, "work", time.Minute); err == nil {
+		t.Fatal("unlocked without approval")
+	}
+	h.prompter.err = nil
+	for name, d := range map[string]time.Duration{"zero": 0, "too long": MaxUnlock + time.Second} {
+		if err := unlockReq(t, h.client(t), ExtUnlock, "work", d); err == nil {
+			t.Errorf("%s: unlocked", name)
+		}
+	}
+	if err := unlockReq(t, h.client(t), ExtUnlock, "missing", time.Minute); err == nil {
+		t.Fatal("unlocked a missing key")
+	}
+
+	// A session-bound connection is ssh or a forwarded agent, not the CLI.
+	c := h.client(t)
+	if _, err := c.Extension("session-bind@openssh.com", sessionBind(t, newSigner(t), []byte("sid"), true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := unlockReq(t, c, ExtUnlock, "work", time.Minute); err == nil {
+		t.Fatal("unlocked over a forwarded connection")
+	}
+
+	h.store.keys[0].Archived = true
+	if err := unlockReq(t, h.client(t), ExtUnlock, "work", time.Minute); err == nil {
+		t.Fatal("unlocked an archived key")
+	}
+	h.store.keys[0].Archived = false
+
+	before := h.prompter.count()
+	if _, err := h.client(t).Sign(h.signer.PublicKey(), data); err != nil {
+		t.Fatal(err)
+	}
+	if h.prompter.count() != before+1 {
+		t.Fatal("a refused unlock left the key unlocked")
+	}
+}
