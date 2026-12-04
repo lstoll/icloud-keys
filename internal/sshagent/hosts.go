@@ -2,11 +2,16 @@ package sshagent
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // KnownHostsNamer returns a HostName func that maps a host key back to its
@@ -94,4 +99,51 @@ func isIPName(n string) bool {
 		n = h
 	}
 	return net.ParseIP(n) != nil
+}
+
+// KnownHostKeys returns the host keys that known_hosts files list for host: a
+// name or IP, with an optional port (22 if omitted), as ssh would look it up.
+// Hashed entries match too. Missing files and unparseable lines (such as key
+// types x/crypto doesn't know) are skipped.
+func KnownHostKeys(host string, paths ...string) ([]ssh.PublicKey, error) {
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		host = net.JoinHostPort(strings.Trim(host, "[]"), "22")
+	}
+	var files []string
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			files = append(files, p)
+		}
+	}
+	if len(files) == 0 {
+		return nil, errors.New("no known_hosts file")
+	}
+	cb, err := knownhosts.New(files...)
+	if err != nil {
+		return nil, err
+	}
+	// Ask about a key no entry can hold; the error lists the known ones.
+	_, probe, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	pk, err := ssh.NewPublicKey(probe.Public())
+	if err != nil {
+		return nil, err
+	}
+	// knownhosts prefers the host name to the remote address, so the address
+	// is a placeholder; a zero one can't match an entry.
+	err = cb(host, &net.TCPAddr{}, pk)
+	var keyErr *knownhosts.KeyError
+	if !errors.As(err, &keyErr) {
+		return nil, fmt.Errorf("look up %s in known_hosts: %v", host, err)
+	}
+	keys := make([]ssh.PublicKey, 0, len(keyErr.Want))
+	for _, k := range keyErr.Want {
+		keys = append(keys, k.Key)
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("%s is not in known_hosts; connect to it once first", host)
+	}
+	return keys, nil
 }
