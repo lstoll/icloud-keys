@@ -1,6 +1,7 @@
 # Signed, notarized macOS .app bundles, one per tool, built independently.
-# Snapshots (prereleases) of both tools on default-branch pushes;
-# full releases on <tool>-v* tags (age-plugin-icloud-v1.2.3,
+# Default-branch pushes and owner PRs build, sign and notarize both tools and
+# upload the zips as run artifacts, so signing breakage shows up before a
+# release; they don't publish anything. Releases come from <tool>-v* tags (age-plugin-icloud-v1.2.3,
 # icloud-ssh-agent-v1.2.3). A tag builds only its own tool. (v0.1.0 predates
 # this and is a plain v* tag.) Either push the tag, or publish a release for a
 # new tag in the GitHub UI; the build then attaches the zip to that release.
@@ -58,7 +59,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
-      contents: write # gh release create + upload zip
+      contents: write # tags only: gh release create + upload zip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,15 +74,10 @@ jobs:
           TOOL: ${{ matrix.tool }}
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            v="${GITHUB_REF_NAME#"${TOOL}-v"}"
-            echo "version=$v" >> "$GITHUB_OUTPUT"
-            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME#"${TOOL}-v"}" >> "$GITHUB_OUTPUT"
           else
-            v="$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}"
-            echo "version=$v" >> "$GITHUB_OUTPUT"
-            echo "tag=snapshot-${TOOL}-$v" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            # Names the artifact zip; nothing is tagged or released.
+            echo "version=$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
       - name: Dist
         env:
@@ -96,12 +92,11 @@ jobs:
           name: ${{ matrix.tool }}-macos
           path: dist/*.zip
       - name: GitHub Release
-        if: github.event_name != 'pull_request'
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ github.ref_name }}
           VERSION: ${{ steps.version.outputs.version }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
           TOOL: ${{ matrix.tool }}
         run: |
           zip="dist/${TOOL}-${VERSION}-darwin.zip"
@@ -110,11 +105,6 @@ jobs:
           # This also makes re-running a failed job safe.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip" --clobber
-          elif [ "$PRERELEASE" = true ]; then
-            gh release create "$TAG" "$zip" \
-              --title "snapshot ${TOOL} ${VERSION}" \
-              --prerelease \
-              --latest=false
           else
             gh release create "$TAG" "$zip" \
               --title "$TAG" \
@@ -123,13 +113,13 @@ jobs:
           fi
       # GITHUB_TOKEN cannot trigger on: release workflows, so bump here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name != 'pull_request' && steps.version.outputs.prerelease != 'true'
+        if: github.ref_type == 'tag'
         with:
           repository: lstoll/homebrew-tap
           path: homebrew-tap
           persist-credentials: false
       - name: Bump tap
-        if: github.event_name != 'pull_request' && steps.version.outputs.prerelease != 'true'
+        if: github.ref_type == 'tag'
         env:
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
